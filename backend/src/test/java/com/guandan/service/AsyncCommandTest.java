@@ -9,13 +9,17 @@ import com.guandan.api.dto.LegalActionsResponse;
 import com.guandan.api.dto.MoveView;
 import com.guandan.api.dto.ResolveRequest;
 import com.guandan.bots.RandomLegalPolicy;
+import com.guandan.domain.CardIds;
 import com.guandan.domain.Deck;
 import com.guandan.domain.RuleProfile;
 import com.guandan.domain.model.EngineOutcome;
 import com.guandan.domain.model.GameRuleException;
 import com.guandan.domain.model.GameState;
+import com.guandan.domain.model.Move;
 import com.guandan.domain.model.Phase;
+import com.guandan.domain.model.Trick;
 import com.guandan.engine.GameEngine;
+import com.guandan.rules.MoveClassifier;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayDeque;
@@ -205,6 +209,32 @@ class AsyncCommandTest {
         assertEquals(version, rec.state.version());
     }
 
+    @Test
+    void test_async_pass_command_completes() {
+        InMemoryGameStore store = new InMemoryGameStore();
+        GameService svc = asyncService(store);
+        // 与 GameServiceTest.test_pass_allowed_when_following 同形：真人对有效桌面跟牌，PASS 合法
+        Move single5 = MoveClassifier.classify(CardIds.parse("S5@0"), PROFILE).get(0);
+        GameState follow = stateWithHands(
+                List.of(CardIds.parse("S3@0 H4@0"), CardIds.parse("H6@0"),
+                        CardIds.parse("D7@0"), CardIds.parse("C8@0")),
+                0, new Trick(1, single5, Set.of(0, 2, 3)), List.of(), Phase.PLAYING, null, 5L);
+        store.create("g-pass", "t-pass", SEED, follow, true);
+        CommandRequest cmd = passCommand(5L);
+
+        CommandOutcome outcome = svc.submitCommand("g-pass", "t-pass", cmd);
+
+        CommandOutcome.Pending pending = assertInstanceOf(CommandOutcome.Pending.class, outcome);
+        assertEquals(cmd.requestId(), pending.requestId());
+        executor.drain();
+        CommandOutcome.Completed completed = assertInstanceOf(CommandOutcome.Completed.class,
+                svc.commandStatus("g-pass", "t-pass", cmd.requestId()));
+        assertEquals(6L, completed.response().acceptedVersion(), "过牌使 version+1");
+        assertTrue(completed.response().state().version() > 0L);
+        GameRecord rec = store.get("g-pass");
+        assertNull(rec.currentJob, "提交后释放任务占位");
+    }
+
     // ---- 终态失败 ----
 
     @Test
@@ -363,6 +393,11 @@ class AsyncCommandTest {
     private static CommandRequest playCommand(long version, MoveView mv) {
         return new CommandRequest(UUID.randomUUID().toString(), version,
                 new ActionRequest("PLAY", mv.cardIds(), mv.interpretationKey()));
+    }
+
+    private static CommandRequest passCommand(long version) {
+        return new CommandRequest(UUID.randomUUID().toString(), version,
+                new ActionRequest("PASS", null, null));
     }
 
     private static GameState stateWithHands(List<List<Integer>> hands, Integer currentPlayer,
