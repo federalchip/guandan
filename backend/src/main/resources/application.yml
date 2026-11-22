@@ -17,3 +17,4 @@ guandan:
     async-enabled: false
     batch-timeout-ms: 12000
     poll-after-ms: 500
+    single-decision-timeout-ms: 4000

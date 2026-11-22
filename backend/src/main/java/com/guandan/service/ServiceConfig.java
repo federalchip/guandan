@@ -7,6 +7,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -36,8 +37,24 @@ public class ServiceConfig {
     AsyncCommandConfig asyncCommandConfig(
             @Value("${guandan.commands.async-enabled:false}") boolean asyncEnabled,
             @Value("${guandan.commands.batch-timeout-ms:12000}") long batchTimeoutMillis,
-            @Value("${guandan.commands.poll-after-ms:500}") long pollAfterMillis) {
-        return new AsyncCommandConfig(asyncEnabled, batchTimeoutMillis, pollAfterMillis);
+            @Value("${guandan.commands.poll-after-ms:500}") long pollAfterMillis,
+            @Value("${guandan.commands.single-decision-timeout-ms:4000}") long singleDecisionTimeoutMillis) {
+        return new AsyncCommandConfig(asyncEnabled, batchTimeoutMillis, pollAfterMillis, singleDecisionTimeoutMillis);
+    }
+
+    @Bean
+    BotPolicy localFallbackPolicy() {
+        return RandomLegalPolicy::chooseAction;
+    }
+
+    @Bean
+    Clock clock() {
+        return Clock.systemUTC();
+    }
+
+    @Bean(destroyMethod = "shutdown")
+    WatchdogScheduler watchdogScheduler() {
+        return new ScheduledWatchdogScheduler();
     }
 
     @Bean(destroyMethod = "shutdown")

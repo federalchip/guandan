@@ -48,7 +48,7 @@ class AsyncHttpContractTest {
         @Bean @Primary @Qualifier("commandExecutor")
         Executor manualExecutor() { return new ManualExecutor(); }
 
-        @Bean @Primary
+        @Bean @Primary @Qualifier("botPolicy")
         BotPolicy controllablePolicy() { return new ControllablePolicy(); }
     }
 

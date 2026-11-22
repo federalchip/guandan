@@ -25,6 +25,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -54,11 +55,17 @@ public class GameService {
     private final Executor executor;
     private final AsyncCommandConfig commandConfig;
     private final BotBatchRunner runner;
+    private final BotBatchRunner localRunner;
+    private final Clock clock;
+    private final WatchdogScheduler watchdogScheduler;
 
     @Autowired
-    public GameService(InMemoryGameStore store, GameSeedSource seedSource, BotPolicy policy,
-                       ActionAdvancer advancer, @Qualifier("commandExecutor") Executor commandExecutor,
-                       AsyncCommandConfig commandConfig) {
+    public GameService(InMemoryGameStore store, GameSeedSource seedSource,
+                       @Qualifier("botPolicy") BotPolicy policy, ActionAdvancer advancer,
+                       @Qualifier("commandExecutor") Executor commandExecutor,
+                       AsyncCommandConfig commandConfig,
+                       @Qualifier("localFallbackPolicy") BotPolicy localFallbackPolicy,
+                       Clock clock, WatchdogScheduler watchdogScheduler) {
         this.store = store;
         this.seedSource = seedSource;
         this.policy = policy;
@@ -66,12 +73,30 @@ public class GameService {
         this.executor = commandExecutor;
         this.commandConfig = commandConfig;
         this.runner = new BotBatchRunner(policy, advancer);
+        this.localRunner = new BotBatchRunner(localFallbackPolicy, advancer);
+        this.clock = clock;
+        this.watchdogScheduler = watchdogScheduler;
     }
 
-    /** 同步便捷构造器：现有单元测试沿用，异步关闭、执行器为直接执行。 */
+    /** 同步便捷构造器：现有单元测试沿用，异步关闭、执行器为直接执行、调度器 no-op。 */
     public GameService(InMemoryGameStore store, GameSeedSource seedSource, BotPolicy policy,
                        ActionAdvancer advancer) {
-        this(store, seedSource, policy, advancer, Runnable::run, AsyncCommandConfig.syncDefaults());
+        this(store, seedSource, policy, advancer, Runnable::run, AsyncCommandConfig.syncDefaults(), policy,
+                Clock.systemUTC(), noopScheduler());
+    }
+
+    /** 异步测试便捷构造器：兜底策略 = 主策略；需要假时钟/手动调度器的测试用九参构造器。 */
+    public GameService(InMemoryGameStore store, GameSeedSource seedSource, BotPolicy policy,
+                       ActionAdvancer advancer, Executor commandExecutor, AsyncCommandConfig commandConfig) {
+        this(store, seedSource, policy, advancer, commandExecutor, commandConfig, policy,
+                Clock.systemUTC(), noopScheduler());
+    }
+
+    private static WatchdogScheduler noopScheduler() {
+        return new WatchdogScheduler() {
+            @Override public void schedule(Runnable task, long delayMillis) { }
+            @Override public void scheduleWithFixedDelay(Runnable task, long initialDelayMillis, long periodMillis) { }
+        };
     }
 
     public CreatedGame createGame() {
@@ -184,13 +209,14 @@ public class GameService {
             origin = rec.state;
             startSeq = rec.nextSeq;
             job = new CommandJob(command.requestId(), fingerprint, origin.version(),
-                    ++rec.jobGeneration, System.currentTimeMillis() + commandConfig.batchTimeoutMillis());
+                    ++rec.jobGeneration, clock.millis() + commandConfig.batchTimeoutMillis(),
+                    origin, humanAction, startSeq);
             rec.currentJob = job;
         } finally {
             rec.lock.unlock();
         }
         try {
-            executor.execute(() -> runAsyncBatch(rec, job, origin, humanAction, startSeq));
+            executor.execute(() -> runAsyncBatch(rec, job));
         } catch (RejectedExecutionException e) {
             rec.lock.lock();
             try {
@@ -202,6 +228,7 @@ public class GameService {
             }
             throw new GameRuleException("COMMAND_QUEUE_FULL", "命令队列已满，请稍后重试", Map.of());
         }
+        watchdogScheduler.schedule(() -> recoverExpiredJob(rec, job), commandConfig.batchTimeoutMillis());
         return new CommandOutcome.Pending(job.requestId(), commandConfig.pollAfterMillis());
     }
 
@@ -228,9 +255,10 @@ public class GameService {
         }
     }
 
-    private void runAsyncBatch(GameRecord rec, CommandJob job, GameState origin, Action humanAction, long startSeq) {
+    private void runAsyncBatch(GameRecord rec, CommandJob job) {
         try {
-            BotBatchRunner.BatchResult r = runner.run(origin, humanAction, rec.gameSeed, startSeq);
+            BotBatchRunner.BatchResult r = runner.run(job.originState(), job.humanAction(),
+                    rec.gameSeed, job.startSeq());
             rec.lock.lock();
             try {
                 if (!ownsJob(rec, job)) {
@@ -244,9 +272,50 @@ public class GameService {
             }
         } catch (GameRuleException e) {
             failJob(rec, job, e.code(), e.getMessage());
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             log.error("异步批次内部故障: game={} request={}", rec.gameId, job.requestId(), e);
             failJob(rec, job, "INTERNAL_ERROR", "内部错误");
+        }
+    }
+
+    /**
+     * 看门狗：整批截止后接管。先取局锁使原任务代次失效并登记恢复任务（保持占用、继续拒绝新命令），
+     * 再以本地兜底策略从未提交起点重算（无锁、无网络、受 512 步上限约束），最后走 commitBatch 原子提交。
+     * 已提交/已失败/已被接管的命令在此为 no-op；旧工作线程的迟到提交被 ownsJob 代次核对拒绝。
+     */
+    private void recoverExpiredJob(GameRecord rec, CommandJob job) {
+        CommandJob recovery;
+        rec.lock.lock();
+        try {
+            if (rec.currentJob != job || clock.millis() < job.deadlineMillis()) {
+                return;
+            }
+            log.warn("看门狗接管超时批次: game={} request={}", rec.gameId, job.requestId());
+            recovery = new CommandJob(job.requestId(), job.fingerprint(), job.startVersion(),
+                    ++rec.jobGeneration, clock.millis() + commandConfig.batchTimeoutMillis(),
+                    job.originState(), job.humanAction(), job.startSeq());
+            rec.currentJob = recovery;
+        } finally {
+            rec.lock.unlock();
+        }
+        try {
+            BotBatchRunner.BatchResult r = localRunner.run(recovery.originState(), recovery.humanAction(),
+                    rec.gameSeed, recovery.startSeq());
+            rec.lock.lock();
+            try {
+                if (!ownsJob(rec, recovery)) {
+                    return;
+                }
+                commitBatch(rec, recovery.requestId(), recovery.fingerprint(), r);
+                rec.currentJob = null;
+            } finally {
+                rec.lock.unlock();
+            }
+        } catch (GameRuleException e) {
+            failJob(rec, recovery, e.code(), e.getMessage());
+        } catch (RuntimeException | Error e) {
+            log.error("看门狗重算故障: game={} request={}", rec.gameId, recovery.requestId(), e);
+            failJob(rec, recovery, "INTERNAL_ERROR", "内部错误");
         }
     }
 
