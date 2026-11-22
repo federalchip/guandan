@@ -26,6 +26,7 @@ import java.util.SplittableRandom;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -54,7 +55,14 @@ class AsyncHttpContractTest {
 
     static final class ManualExecutor implements Executor {
         final Queue<Runnable> queue = new ConcurrentLinkedQueue<>();
-        @Override public void execute(Runnable command) { queue.add(command); }
+        volatile boolean rejectNext;
+        @Override public void execute(Runnable command) {
+            if (rejectNext) {
+                rejectNext = false;
+                throw new RejectedExecutionException("queue full (test)");
+            }
+            queue.add(command);
+        }
         void drain() { Runnable r; while ((r = queue.poll()) != null) r.run(); }
     }
 
@@ -246,5 +254,46 @@ class AsyncHttpContractTest {
                 .andExpect(jsonPath("$.status").value("FAILED"))
                 .andExpect(jsonPath("$.error.code").value("INTERNAL_ERROR"));
         assertEquals(0, ((ManualExecutor) manualExecutor).queue.size());
+    }
+
+    @Test
+    void test_command_status_requires_valid_token() throws Exception {
+        GameRef g = createGame();
+        String rid = UUID.randomUUID().toString();
+        postAction(g, rid, firstSingleBody(g));
+        String path = BASE + "/" + g.id() + "/commands/" + rid;
+        mvc.perform(get(path))
+                .andExpect(status().isUnauthorized());                    // 无令牌
+        mvc.perform(get(path).header("Authorization", "Bearer"))
+                .andExpect(status().isUnauthorized());                    // 空令牌
+        mvc.perform(get(path).header("Authorization", "Bearer malformed-token"))
+                .andExpect(status().isUnauthorized());                    // 无效令牌
+    }
+
+    @Test
+    void test_queue_full_returns_503_and_same_id_retry_recovers() throws Exception {
+        GameRef g = createGame();
+        String rid = UUID.randomUUID().toString();
+        String action = firstSingleBody(g);
+        ManualExecutor me = (ManualExecutor) manualExecutor;
+        me.rejectNext = true;
+        mvc.perform(post(BASE + "/" + g.id() + "/actions").header("Authorization", auth(g.token()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(commandJson(rid, g.version(), action)))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("COMMAND_QUEUE_FULL"));
+        // 拒绝后任务已清除：查询观察到 404（竞态窗口观察者视角），原 ID 原体重试可恢复
+        mvc.perform(get(BASE + "/" + g.id() + "/commands/" + rid).header("Authorization", auth(g.token())))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("COMMAND_NOT_FOUND"));
+        mvc.perform(post(BASE + "/" + g.id() + "/actions").header("Authorization", auth(g.token()))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(commandJson(rid, g.version(), action)))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("PENDING"));
+        ((ManualExecutor) manualExecutor).drain();
+        mvc.perform(get(BASE + "/" + g.id() + "/commands/" + rid).header("Authorization", auth(g.token())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
     }
 }
