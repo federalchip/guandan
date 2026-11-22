@@ -171,6 +171,19 @@
 相关配置（`application.yml`）：`guandan.commands.async-enabled`（默认 `false`）、
 `guandan.commands.batch-timeout-ms`（默认 `12000`）、`guandan.commands.poll-after-ms`（默认 `500`）。
 模式在牌局创建时固定，运行中修改配置不影响已有牌局。
+- `guandan.commands.single-decision-timeout-ms`（默认 `4000`）：单次模型决策预算；当前仅登记配置，
+  由阶段 D 模型网关执行（本地策略即时返回，无需超时）。
+- `guandan.games.sweep-enabled`（默认 `true`）、`guandan.games.finished-ttl-ms`（默认 `600000`）、
+  `guandan.games.sweep-period-ms`（默认 `300000`）：已结算牌局回收配置。
+
+看门狗与回收（阶段 B）：
+
+- 异步命令在整批截止时间（`batch-timeout-ms`）内未提交时，看门狗使原任务代次失效，以本地策略从
+  未提交的起始快照重算整批并原子提交；旧工作任务的迟到结果被代次核对拒绝，不产生第二次提交或重复事件。
+- 工作任务异常（含 `Error` 逃逸）落终态 `FAILED` 并释放任务占位，不再卡死牌局；看门狗对已终态命令不再动作。
+- 已结算（FINISHED）且闲置超过 `finished-ttl-ms` 的牌局按 `sweep-period-ms` 周期回收，连同事件、
+  幂等缓存与命令终态一起清理；回收后 `GET /games/{id}` 返回 `404 GAME_NOT_FOUND`，走既有重新开局提示。
+  进行中的牌局不受回收影响；进程重启清空行为不变。
 
 - `POST /api/v1/games/{id}/actions`
   - 异步登记成功：`202 {"request_id":"…","status":"PENDING","poll_after_ms":500}`。202 仅表示已登记，不表示真人动作已提交；牌局对外保持上一个已提交快照。
