@@ -63,7 +63,8 @@ class WatchdogTest {
 
     private GameService service(InMemoryGameStore store, BotPolicy primary, BotPolicy fallback) {
         return new GameService(store, () -> SEED, primary, GameEngine::applyAction, executor,
-                new AsyncCommandConfig(true, BATCH_TIMEOUT, 500L), fallback, clock, scheduler);
+                new AsyncCommandConfig(true, BATCH_TIMEOUT, 500L), fallback, clock, scheduler,
+                EvictionConfig.defaults());
     }
 
     private static MoveView firstSingle(LegalActionsResponse la) {

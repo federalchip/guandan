@@ -19,6 +19,7 @@ import com.guandan.domain.model.Phase;
 import com.guandan.engine.GameEngine;
 import com.guandan.engine.PlayerViewFactory;
 import com.guandan.rules.LegalMoveGenerator;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -58,6 +59,7 @@ public class GameService {
     private final BotBatchRunner localRunner;
     private final Clock clock;
     private final WatchdogScheduler watchdogScheduler;
+    private final EvictionConfig evictionConfig;
 
     @Autowired
     public GameService(InMemoryGameStore store, GameSeedSource seedSource,
@@ -65,7 +67,7 @@ public class GameService {
                        @Qualifier("commandExecutor") Executor commandExecutor,
                        AsyncCommandConfig commandConfig,
                        @Qualifier("localFallbackPolicy") BotPolicy localFallbackPolicy,
-                       Clock clock, WatchdogScheduler watchdogScheduler) {
+                       Clock clock, WatchdogScheduler watchdogScheduler, EvictionConfig evictionConfig) {
         this.store = store;
         this.seedSource = seedSource;
         this.policy = policy;
@@ -76,20 +78,21 @@ public class GameService {
         this.localRunner = new BotBatchRunner(localFallbackPolicy, advancer);
         this.clock = clock;
         this.watchdogScheduler = watchdogScheduler;
+        this.evictionConfig = evictionConfig;
     }
 
     /** 同步便捷构造器：现有单元测试沿用，异步关闭、执行器为直接执行、调度器 no-op。 */
     public GameService(InMemoryGameStore store, GameSeedSource seedSource, BotPolicy policy,
                        ActionAdvancer advancer) {
         this(store, seedSource, policy, advancer, Runnable::run, AsyncCommandConfig.syncDefaults(), policy,
-                Clock.systemUTC(), noopScheduler());
+                Clock.systemUTC(), noopScheduler(), EvictionConfig.defaults());
     }
 
-    /** 异步测试便捷构造器：兜底策略 = 主策略；需要假时钟/手动调度器的测试用九参构造器。 */
+    /** 异步测试便捷构造器：兜底策略 = 主策略；需要假时钟/手动调度器的测试用十参构造器。 */
     public GameService(InMemoryGameStore store, GameSeedSource seedSource, BotPolicy policy,
                        ActionAdvancer advancer, Executor commandExecutor, AsyncCommandConfig commandConfig) {
         this(store, seedSource, policy, advancer, commandExecutor, commandConfig, policy,
-                Clock.systemUTC(), noopScheduler());
+                Clock.systemUTC(), noopScheduler(), EvictionConfig.defaults());
     }
 
     private static WatchdogScheduler noopScheduler() {
@@ -416,6 +419,41 @@ public class GameService {
         }
     }
 
+    /** 回收已结算且闲置超过 TTL 的局：先使运行中任务失去所有权，再清空事件/幂等缓存并从存储移除。 */
+    void sweepExpiredGames() {
+        long now = clock.millis();
+        for (GameRecord rec : store.snapshot()) {
+            if (rec.state.phase() == Phase.PLAYING) {
+                continue;
+            }
+            rec.lock.lock();
+            try {
+                if (rec.state.phase() == Phase.PLAYING
+                        || now - rec.lastActivityMillis < evictionConfig.finishedTtlMillis()) {
+                    continue;   // 双检：锁外读取的 phase 可能过期
+                }
+                log.info("回收已结算牌局: game={}", rec.gameId);
+                rec.jobGeneration++;          // 尚在运行的工作任务立即失去所有权（设计文档要求）
+                rec.currentJob = null;
+                rec.events.clear();
+                rec.idempotency.clear();
+                rec.failures.clear();
+                store.remove(rec.gameId, rec.sessionToken);
+            } finally {
+                rec.lock.unlock();
+            }
+        }
+    }
+
+    /** Spring 上下文启动后按固定周期扫描回收；直接构造（单元测试）不触发，测试显式调用 sweepExpiredGames。 */
+    @PostConstruct
+    void startSweeper() {
+        if (evictionConfig.enabled()) {
+            watchdogScheduler.scheduleWithFixedDelay(this::sweepExpiredGames,
+                    evictionConfig.sweepPeriodMillis(), evictionConfig.sweepPeriodMillis());
+        }
+    }
+
     /**
      * 仅校验会话（不取锁、不返回记录），供前置鉴权拦截器在请求体解析前调用；失败抛
      * {@link GameRuleException}（SESSION_INVALID/GAME_NOT_FOUND/SESSION_FORBIDDEN）。
@@ -434,6 +472,7 @@ public class GameService {
                     Map.of("game_id", String.valueOf(gameId)));
         }
         if (rec.sessionToken.equals(sessionToken)) {
+            rec.lastActivityMillis = clock.millis();
             return rec;
         }
         if (store.gameIdForToken(sessionToken) != null) {

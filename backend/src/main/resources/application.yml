@@ -18,3 +18,7 @@ guandan:
     batch-timeout-ms: 12000
     poll-after-ms: 500
     single-decision-timeout-ms: 4000
+  games:
+    sweep-enabled: true
+    finished-ttl-ms: 600000
+    sweep-period-ms: 300000

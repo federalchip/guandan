@@ -10,7 +10,8 @@ import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 一局的可变记录：状态、公开事件、幂等账本、事件序号与每局 {@link ReentrantLock}。
- * 所有可变字段仅在持有 {@link #lock} 时读写；ConcurrentHashMap 只管理局记录，不代替整局锁。
+ * 所有可变字段仅在持有 {@link #lock} 时读写；lastActivityMillis 为 volatile 闲置标记，由鉴权路径无锁更新；
+ * ConcurrentHashMap 只管理局记录，不代替整局锁。
  */
 final class GameRecord {
 
@@ -26,6 +27,7 @@ final class GameRecord {
     long jobGeneration;
     long nextSeq = 1;
     volatile GameState state;
+    volatile long lastActivityMillis;
 
     GameRecord(String gameId, String sessionToken, long gameSeed, GameState state) {
         this(gameId, sessionToken, gameSeed, state, false);

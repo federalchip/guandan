@@ -64,4 +64,12 @@ public class ServiceConfig {
         pool.allowCoreThreadTimeOut(true);
         return pool;
     }
+
+    @Bean
+    EvictionConfig evictionConfig(
+            @Value("${guandan.games.sweep-enabled:true}") boolean enabled,
+            @Value("${guandan.games.finished-ttl-ms:600000}") long finishedTtlMillis,
+            @Value("${guandan.games.sweep-period-ms:300000}") long sweepPeriodMillis) {
+        return new EvictionConfig(enabled, finishedTtlMillis, sweepPeriodMillis);
+    }
 }
