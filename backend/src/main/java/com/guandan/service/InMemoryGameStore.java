@@ -3,6 +3,8 @@ package com.guandan.service;
 import com.guandan.domain.model.GameState;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -17,7 +19,11 @@ public class InMemoryGameStore {
     private final ConcurrentHashMap<String, String> tokenToGameId = new ConcurrentHashMap<>();
 
     GameRecord create(String gameId, String sessionToken, long gameSeed, GameState initialState) {
-        GameRecord record = new GameRecord(gameId, sessionToken, gameSeed, initialState);
+        return create(gameId, sessionToken, gameSeed, initialState, false);
+    }
+
+    GameRecord create(String gameId, String sessionToken, long gameSeed, GameState initialState, boolean asyncMode) {
+        GameRecord record = new GameRecord(gameId, sessionToken, gameSeed, initialState, asyncMode);
         games.put(gameId, record);
         tokenToGameId.put(sessionToken, gameId);
         return record;
@@ -34,5 +40,14 @@ public class InMemoryGameStore {
 
     int size() {
         return games.size();
+    }
+
+    List<GameRecord> snapshot() {
+        return new ArrayList<>(games.values());
+    }
+
+    void remove(String gameId, String sessionToken) {
+        games.remove(gameId);
+        tokenToGameId.remove(sessionToken);
     }
 }
